@@ -1,0 +1,498 @@
+#include <hip/hip_runtime.h>
+#include <cfloat>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <array>
+#include <vector>
+
+#define HIP_CHECK(call)                                                        \
+    do {                                                                       \
+        hipError_t err = (call);                                               \
+        if (err != hipSuccess) {                                               \
+            fprintf(stderr, "HIP error at %s:%d: %s\n", __FILE__, __LINE__,    \
+                    hipGetErrorString(err));                                   \
+            exit(EXIT_FAILURE);                                                \
+        }                                                                      \
+    } while (0)
+
+struct nms_data
+{
+    float score;
+    std::array<float, 4> box;
+    int box_index;
+};
+
+// Sorts box-score pairs by score in descending order.
+// Single block, single batch, single class.
+// block size = min(aligned_num_boxes, 1024)
+//   boxes:  [num_boxes, 4]              (read-only)
+//   scores: [num_boxes]                 (read-only)
+//   output: [aligned_num_boxes]         of nms_data
+__global__ void bitonic_sort_boxes(const float* boxes,
+                                   const float* scores,
+                                   nms_data* output,
+                                   const int num_boxes,
+                                   const int aligned_num_boxes,
+                                   const float score_threshold)
+{
+    int n_threads = blockDim.x;
+    int tid = threadIdx.x;
+
+    for (int idx = tid; idx < aligned_num_boxes; idx += n_threads) {
+        if (idx < num_boxes) {
+            int bi = idx * 4;
+            output[idx].score = scores[idx];
+            output[idx].box[0] = boxes[bi];
+            output[idx].box[1] = boxes[bi + 1];
+            output[idx].box[2] = boxes[bi + 2];
+            output[idx].box[3] = boxes[bi + 3];
+            output[idx].box_index = idx;
+        } else {
+            output[idx].score = -FLT_MAX;
+            output[idx].box[0] = 0.f;
+            output[idx].box[1] = 0.f;
+            output[idx].box[2] = 0.f;
+            output[idx].box[3] = 0.f;
+            output[idx].box_index = -1;
+        }
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= aligned_num_boxes; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int idx = tid; idx < aligned_num_boxes; idx += n_threads) {
+                int partner = idx ^ j;
+                if (partner > idx) {
+                    nms_data pair_a = output[idx];
+                    nms_data pair_b = output[partner];
+                    bool descending = ((idx & k) == 0);
+                    if ((descending && pair_a.score < pair_b.score) ||
+                        (!descending && pair_a.score > pair_b.score)) {
+                        output[idx] = pair_b;
+                        output[partner] = pair_a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// a: [4] bounding box A
+// b: [4] bounding box B
+template <class T>
+__device__ inline bool is_iou_over_threshold(const T* a, const T* b, const float threshold)
+{
+    T left = max(a[0], b[0]);
+    T right = min(a[2], b[2]);
+    T top = max(a[1], b[1]);
+    T bottom = min(a[3], b[3]);
+    T width = max(right - left, static_cast<T>(0));
+    T height = max(bottom - top, static_cast<T>(0));
+    // Do we need promoted type?
+    T interS = static_cast<T>(width) * height;
+    T Sa = (static_cast<T>(a[2]) - a[0]) * (a[3] - a[1]);
+    T Sb = (static_cast<T>(b[2]) - b[0]) * (b[3] - b[1]);
+    return (interS / (Sa + Sb - interS)) > threshold;
+}   
+
+
+// Generate IOU pair mask 
+// block size = min(aligned_num_boxes, 1024)
+// grid size = 1
+// 
+// sorted_data: dims[aligned_num_boxes] of nms_data (read-only). Only access dim[num_boxes] since rest are sentinal values.
+// iou_mask: dims[num_boxes, num_boxes] output mask matrix for IOU values
+// TODO: make iou_mask use uint32_t as bitmasks. Each thread will need exclusive access to each uint32_t.
+__global__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int num_boxes, float iou_threshold)
+{
+    int n_threads = blockDim.x;
+    int tid = threadIdx.x;
+    // Each thread does a row of the IoU mask
+    for (int i = tid; i < num_boxes; i += n_threads)
+    {
+        int row_base = i * num_boxes;
+        for (int j = 0; j < num_boxes; ++j)
+        {
+            if (j <= i)
+            {
+                iou_mask[row_base + j] = 0;
+            }
+            else
+            {
+                iou_mask[row_base + j] = is_iou_over_threshold(
+                    sorted_data[i].box.data(),
+                    sorted_data[j].box.data(),
+                    iou_threshold
+                ); 
+            }
+        }
+    }
+}
+
+
+// Filter out boxes in a sequential greedy manner.
+// block size = min(aligned_num_boxes, 1024)
+// grid size = 1
+// nms_output : [num_boxes, 3] as [batch_index, class_index, box_index] with padded values after num_selected_boxes
+__global__ void filter_nms_output(const nms_data* sorted_data, const bool* iou_mask, int64_t* nms_output, const int num_boxes)
+{
+    int n_threads = blockDim.x;
+    int tid = threadIdx.x;
+
+    // fill nms_output and removed with pad value
+    extern __shared__ bool removed[];
+    for (int idx = tid; idx < num_boxes; idx += n_threads)
+    {
+        nms_output[idx * 3 + 0] = 0;
+        nms_output[idx * 3 + 1] = 0;
+        nms_output[idx * 3 + 2] = 0;
+    }
+    for (int idx = tid; idx < num_boxes; idx += n_threads)
+    {
+        removed[idx] = false;
+    }
+    __syncthreads();
+
+    int output_idx = 0;
+    for (int i = 0; i < num_boxes; ++i)
+    {
+        if (not removed[i])
+        {
+            nms_output[output_idx * 3 + 0] = 0; // batch index
+            nms_output[output_idx * 3 + 1] = 0; // class index
+            nms_output[output_idx * 3 + 2] = sorted_data[i].box_index;
+            ++output_idx;
+            for(int j = tid; j < num_boxes; j += n_threads)
+            {
+                removed[j] |= iou_mask[i * num_boxes + j];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+
+// Fused NMS: sort + IoU mask + greedy filter in a single kernel launch.
+// Single block, single batch, single class.
+//   boxes:       [num_boxes, 4]              (read-only)
+//   scores:      [num_boxes]                 (read-only)
+//   sorted_data: [aligned_num_boxes]         of nms_data (intermediate)
+//   iou_mask:    [num_boxes, num_boxes]      of bool     (intermediate)
+//   nms_output:  [num_boxes, 3]              of int64_t  (output)
+// Dynamic shared memory: num_boxes * sizeof(bool) for the removed[] array.
+__global__ void nms_kernel(const float* boxes, const float* scores,
+                           nms_data* sorted_data, bool* iou_mask,
+                           int64_t* nms_output,
+                           int num_boxes, int aligned_num_boxes,
+                           float score_threshold, float iou_threshold)
+{
+    int n_threads = blockDim.x;
+    int tid = threadIdx.x;
+    extern __shared__ bool removed[];
+
+    // Phase 1: Gather and bitonic sort
+    for (int idx = tid; idx < aligned_num_boxes; idx += n_threads) {
+        if (idx < num_boxes) {
+            int bi = idx * 4;
+            sorted_data[idx].score = scores[idx];
+            sorted_data[idx].box[0] = boxes[bi];
+            sorted_data[idx].box[1] = boxes[bi + 1];
+            sorted_data[idx].box[2] = boxes[bi + 2];
+            sorted_data[idx].box[3] = boxes[bi + 3];
+            sorted_data[idx].box_index = idx;
+        } else {
+            sorted_data[idx].score = -FLT_MAX;
+            sorted_data[idx].box[0] = 0.f;
+            sorted_data[idx].box[1] = 0.f;
+            sorted_data[idx].box[2] = 0.f;
+            sorted_data[idx].box[3] = 0.f;
+            sorted_data[idx].box_index = -1;
+        }
+    }
+    __syncthreads();
+
+    for (int k = 2; k <= aligned_num_boxes; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int idx = tid; idx < aligned_num_boxes; idx += n_threads) {
+                int partner = idx ^ j;
+                if (partner > idx) {
+                    nms_data pair_a = sorted_data[idx];
+                    nms_data pair_b = sorted_data[partner];
+                    bool descending = ((idx & k) == 0);
+                    if ((descending && pair_a.score < pair_b.score) ||
+                        (!descending && pair_a.score > pair_b.score)) {
+                        sorted_data[idx] = pair_b;
+                        sorted_data[partner] = pair_a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase 2: Pairwise IoU mask (upper triangle)
+    for (int i = tid; i < num_boxes; i += n_threads) {
+        int row_base = i * num_boxes;
+        for (int j = 0; j < num_boxes; ++j) {
+            if (j <= i) {
+                iou_mask[row_base + j] = false;
+            } else {
+                iou_mask[row_base + j] = is_iou_over_threshold(
+                    sorted_data[i].box.data(),
+                    sorted_data[j].box.data(),
+                    iou_threshold
+                );
+            }
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: Greedy NMS filter
+    for (int idx = tid; idx < num_boxes; idx += n_threads) {
+        nms_output[idx * 3 + 0] = 0;
+        nms_output[idx * 3 + 1] = 0;
+        nms_output[idx * 3 + 2] = 0;
+        removed[idx] = false;
+    }
+    __syncthreads();
+
+    int output_idx = 0;
+    for (int i = 0; i < num_boxes; ++i) {
+        if (!removed[i]) {
+            nms_output[output_idx * 3 + 0] = 0;
+            nms_output[output_idx * 3 + 1] = 0;
+            nms_output[output_idx * 3 + 2] = sorted_data[i].box_index;
+            ++output_idx;
+            for (int j = tid; j < num_boxes; j += n_threads) {
+                removed[j] |= iou_mask[i * num_boxes + j];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/*
+// serial version of filter_nms_output
+// need to prefill nms_output with padding values
+std::array<float, 4> selected_box;
+std::array<bool, num_boxes> removed;
+removed.fill(False);
+int output_idx = 0;
+for (int i = 0; i < num_boxes; ++i)
+{
+    if(not removed[i])
+    {
+        selected_box = sorted_data[i].box;
+        nms_output[output_idx + 0] = 0;
+        nms_output[output_idx + 1] = 0;
+        nms_output[output_idx + 2] = sorted_data[i].box_index;
+        ++output_idx;
+        for (int j = 0; j < num_boxes; ++j)
+        {
+            removed[j] = not iou_mask[i*num_boxes + j];
+        }
+    }
+}
+
+
+// version iterating over output array (not sure it's any better)
+std::array<float, 4> selected_box;
+std::array<bool, num_boxes> removed;
+removed.fill(False);
+int box_idx = 0;
+for (int out_idx = 0; out_idx < num_boxes; ++out_idx)
+{
+    if(box_idx >= num_boxes)
+    {
+        nms_output[out_idx] = pad;
+    }
+    else
+    {
+        selected_box = sorted_data[box_idx].box;
+        nms_output[out_idx] = selected_box;
+        for (int j = 0; j < num_boxes; ++j)
+        {
+            removed[j] = not iou_mask[box_idx*num_boxes + j];
+        }
+        do { ++box_idx } while (removed[box_idx] and box_idx < num_boxes);
+    }
+}
+*/
+
+static unsigned int next_power_of_two(unsigned int n)
+{
+    if (n <= 1) return 1;
+    n--;
+    n |= n >> 1;
+    n |= n >> 2;
+    n |= n >> 4;
+    n |= n >> 8;
+    n |= n >> 16;
+    return n + 1;
+}
+
+
+// ---------------------------------------------------------------------------
+// Test harness
+// ---------------------------------------------------------------------------
+
+static bool run_nms_test(const char* name,
+                         const std::vector<float>& h_boxes,
+                         const std::vector<float>& h_scores,
+                         float iou_threshold,
+                         const std::vector<int>& expected_indices) {
+    int num_boxes = static_cast<int>(h_scores.size());
+    int expected_count = static_cast<int>(expected_indices.size());
+    printf("  %-50s ", name);
+
+    unsigned int aligned = next_power_of_two(num_boxes);
+    int block_size = (aligned < 1024) ? static_cast<int>(aligned) : 1024;
+
+    float *d_boxes, *d_scores;
+    nms_data *d_sorted;
+    bool *d_iou_mask;
+    int64_t *d_nms_output;
+
+    HIP_CHECK(hipMalloc(&d_boxes, num_boxes * 4 * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_scores, num_boxes * sizeof(float)));
+    HIP_CHECK(hipMalloc(&d_sorted, aligned * sizeof(nms_data)));
+    HIP_CHECK(hipMalloc(&d_iou_mask, num_boxes * num_boxes * sizeof(bool)));
+    HIP_CHECK(hipMalloc(&d_nms_output, num_boxes * 3 * sizeof(int64_t)));
+
+    HIP_CHECK(hipMemcpy(d_boxes, h_boxes.data(), num_boxes * 4 * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_scores, h_scores.data(), num_boxes * sizeof(float), hipMemcpyHostToDevice));
+
+    size_t shared_bytes = num_boxes * sizeof(bool);
+    hipLaunchKernelGGL(nms_kernel, dim3(1), dim3(block_size), shared_bytes, 0,
+                       d_boxes, d_scores, d_sorted, d_iou_mask, d_nms_output,
+                       num_boxes, static_cast<int>(aligned), 0.0f, iou_threshold);
+    HIP_CHECK(hipGetLastError());
+    HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<nms_data> h_sorted(aligned);
+    std::vector<bool> h_iou_mask(num_boxes * num_boxes);
+    std::vector<int64_t> h_nms_output(num_boxes * 3);
+
+    HIP_CHECK(hipMemcpy(h_sorted.data(), d_sorted, aligned * sizeof(nms_data), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(h_nms_output.data(), d_nms_output, num_boxes * 3 * sizeof(int64_t), hipMemcpyDeviceToHost));
+
+    // std::vector<bool> is bit-packed; copy via a temporary byte buffer.
+    std::vector<char> mask_buf(num_boxes * num_boxes);
+    HIP_CHECK(hipMemcpy(mask_buf.data(), d_iou_mask, num_boxes * num_boxes * sizeof(bool), hipMemcpyDeviceToHost));
+    for (int i = 0; i < num_boxes * num_boxes; i++)
+        h_iou_mask[i] = mask_buf[i];
+
+    bool passed = true;
+
+    for (int i = 0; i < expected_count && passed; i++) {
+        int64_t got = h_nms_output[i * 3 + 2];
+        if (got != expected_indices[i]) {
+            printf("FAIL (output[%d]: expected box %d, got %lld)\n",
+                   i, expected_indices[i], (long long)got);
+            passed = false;
+        }
+    }
+
+    if (passed) printf("PASSED\n");
+
+    printf("    Sorted order: ");
+    for (int i = 0; i < num_boxes; i++)
+        printf("[box%d s=%.1f] ", h_sorted[i].box_index, h_sorted[i].score);
+    printf("\n");
+
+    printf("    IoU mask (threshold=%.2f):\n", iou_threshold);
+    printf("        ");
+    for (int j = 0; j < num_boxes; j++)
+        printf(" %2d", j);
+    printf("   (sorted position)\n");
+    for (int i = 0; i < num_boxes; i++) {
+        printf("      %d:", i);
+        for (int j = 0; j < num_boxes; j++)
+            printf("  %d", h_iou_mask[i * num_boxes + j] ? 1 : 0);
+        printf("   (box%d)\n", h_sorted[i].box_index);
+    }
+
+    printf("    Kept boxes: ");
+    for (int i = 0; i < expected_count; i++)
+        printf("box%lld ", (long long)h_nms_output[i * 3 + 2]);
+    printf("\n");
+
+    HIP_CHECK(hipFree(d_nms_output));
+    HIP_CHECK(hipFree(d_iou_mask));
+    HIP_CHECK(hipFree(d_sorted));
+    HIP_CHECK(hipFree(d_scores));
+    HIP_CHECK(hipFree(d_boxes));
+
+    return passed;
+}
+
+int main() {
+    printf("=== NMS Pipeline Tests ===\n");
+    bool all_passed = true;
+
+    // Test 1: No overlap — all boxes kept
+    if (!run_nms_test("No overlap (4 boxes, all kept)",
+                      {0,0,10,10,  20,0,30,10,  0,20,10,30,  20,20,30,30},
+                      {5.f, 3.f, 8.f, 1.f},
+                      0.5f, {2, 0, 1, 3}))
+        all_passed = false;
+
+    // Test 2: Identical boxes, unsorted — only highest score kept
+    //   Scores shuffled: B1 has highest (9), sort → [B1, B3, B0, B2]
+    //   All IoU=1.0 → only B1 kept
+    if (!run_nms_test("Identical boxes, unsorted (1 kept)",
+                      {0,0,10,10,  0,0,10,10,  0,0,10,10,  0,0,10,10},
+                      {5.f, 9.f, 3.f, 7.f},
+                      0.5f, {1}))
+        all_passed = false;
+
+    // Test 3: Partial overlap, unsorted, thresh=0.3
+    //   Scores: [5, 3, 9, 7] → sort: [B2(9), B3(7), B0(5), B1(3)]
+    //   IoU(B2,B1)=0.333>0.3 → suppress B1. Keep B2, B3, B0.
+    if (!run_nms_test("Partial overlap, unsorted, thresh=0.3",
+                      {0,0,10,10,  5,0,15,10,  10,0,20,10,  30,0,40,10},
+                      {5.f, 3.f, 9.f, 7.f},
+                      0.3f, {2, 3, 0}))
+        all_passed = false;
+
+    // Test 4: Same boxes, unsorted, higher threshold 0.5
+    //   IoU(B2,B1)=0.333<0.5 → all kept
+    if (!run_nms_test("Same boxes, unsorted, thresh=0.5 (all kept)",
+                      {0,0,10,10,  5,0,15,10,  10,0,20,10,  30,0,40,10},
+                      {5.f, 3.f, 9.f, 7.f},
+                      0.5f, {2, 3, 0, 1}))
+        all_passed = false;
+
+    // Test 5: Chain overlap, unsorted scores
+    //   5 boxes sliding right by 3 units, each 10 wide
+    //   Scores: [6, 2, 10, 4, 8] → sort: [B2(10), B4(8), B0(6), B3(4), B1(2)]
+    //   B2 kept → suppress B3(IoU≈0.54), B1(IoU≈0.54)
+    //   B4 kept, B0 kept
+    if (!run_nms_test("Chain overlap, unsorted, thresh=0.3",
+                      {0,0,10,10,  3,0,13,10,  6,0,16,10,  9,0,19,10,  12,0,22,10},
+                      {6.f, 2.f, 10.f, 4.f, 8.f},
+                      0.3f, {2, 4, 0}))
+        all_passed = false;
+
+    // Test 6: Unsorted, high-score box in middle position
+    //   B1,B3,B0 identical at [0,0,10,10], B2 isolated at [20,0,30,10]
+    //   Scores: [1, 3, 7, 2] → sort: [B2(7), B1(3), B3(2), B0(1)]
+    //   B2 kept. B1 kept → suppress B3,B0 (IoU=1.0>0.5).
+    if (!run_nms_test("Unsorted, high score in middle (2 kept)",
+                      {0,0,10,10,  0,0,10,10,  20,0,30,10,  0,0,10,10},
+                      {1.f, 3.f, 7.f, 2.f},
+                      0.5f, {2, 1}))
+        all_passed = false;
+
+    // Test 7: Single box
+    if (!run_nms_test("Single box",
+                      {0,0,10,10},
+                      {5.f},
+                      0.5f, {0}))
+        all_passed = false;
+
+    printf("=== NMS: %s ===\n", all_passed ? "ALL PASSED" : "SOME FAILED");
+    return all_passed ? EXIT_SUCCESS : EXIT_FAILURE;
+}
