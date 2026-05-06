@@ -148,9 +148,6 @@ __global__ void filter_nms_output(const nms_data* sorted_data, const bool* iou_m
         nms_output[idx * 3 + 0] = 0;
         nms_output[idx * 3 + 1] = 0;
         nms_output[idx * 3 + 2] = 0;
-    }
-    for (int idx = tid; idx < num_boxes; idx += n_threads)
-    {
         removed[idx] = false;
     }
     __syncthreads();
@@ -182,11 +179,16 @@ __global__ void filter_nms_output(const nms_data* sorted_data, const bool* iou_m
 //   iou_mask:    [num_boxes, num_boxes]      of bool     (intermediate)
 //   nms_output:  [num_boxes, 3]              of int64_t  (output)
 // Dynamic shared memory: num_boxes * sizeof(bool) for the removed[] array.
-__global__ void nms_kernel(const float* boxes, const float* scores,
-                           nms_data* sorted_data, bool* iou_mask,
+__global__ void nms_kernel(const float* boxes,
+                           const float* scores,
+                           nms_data* sorted_data,
+                           bool* iou_mask,
                            int64_t* nms_output,
-                           int num_boxes, int aligned_num_boxes,
-                           float score_threshold, float iou_threshold)
+                           int num_boxes,
+                           int aligned_num_boxes,
+                           int max_output_boxes_per_class,
+                           float score_threshold,
+                           float iou_threshold)
 {
     int n_threads = blockDim.x;
     int tid = threadIdx.x;
@@ -254,22 +256,22 @@ __global__ void nms_kernel(const float* boxes, const float* scores,
         nms_output[idx * 3 + 0] = 0;
         nms_output[idx * 3 + 1] = 0;
         nms_output[idx * 3 + 2] = 0;
-        removed[idx] = false;
+        removed[idx] = sorted_data[j].score < score_threshold;
     }
     __syncthreads();
 
     int output_idx = 0;
     for (int i = 0; i < num_boxes; ++i) {
-        if (!removed[i]) {
+        if (not removed[i]) {
             nms_output[output_idx * 3 + 0] = 0;
             nms_output[output_idx * 3 + 1] = 0;
             nms_output[output_idx * 3 + 2] = sorted_data[i].box_index;
             ++output_idx;
             for (int j = tid; j < num_boxes; j += n_threads) {
-                removed[j] |= iou_mask[i * num_boxes + j];
+                removed[j] |= (iou_mask[i * num_boxes + j]);
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
