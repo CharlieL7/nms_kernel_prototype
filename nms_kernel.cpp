@@ -2,7 +2,6 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
-#include <ctime>
 #include <array>
 #include <vector>
 
@@ -26,9 +25,11 @@ struct nms_data
 // Sorts box-score pairs by score in descending order.
 // Single block, single batch, single class.
 // block size = min(aligned_num_boxes, 1024)
+// aligned_num_boxes must be a power of 2.
 //   boxes:  [num_boxes, 4]              (read-only)
 //   scores: [num_boxes]                 (read-only)
-//   output: [aligned_num_boxes]         of nms_data
+//   output: [aligned_num_boxes]         of nms_dataa
+//   TODO could sort on score and box_index and then gather boxes
 __device__ void bitonic_sort_boxes(const float* boxes,
                                    const float* scores,
                                    nms_data* output,
@@ -104,6 +105,7 @@ __device__ inline bool is_iou_over_threshold(const T* a, const T* b, const float
 // sorted_data: dims[aligned_num_boxes] of nms_data (read-only). Only access dim[num_boxes] since rest are sentinal values.
 // iou_mask: dims[num_boxes, num_boxes] output mask matrix for IOU values
 // TODO: make iou_mask use uint32_t as bitmasks. Each thread will need exclusive access to each uint32_t.
+// TODO: distribute work better since doing by row each thread has 1 to num_boxes IoU calculations
 __device__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int num_boxes, float iou_threshold)
 {
     int n_threads = blockDim.x;
@@ -112,20 +114,14 @@ __device__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int n
     for (int i = tid; i < num_boxes; i += n_threads)
     {
         int row_base = i * num_boxes;
-        for (int j = 0; j < num_boxes; ++j)
+        for (int j = i + 1; j < num_boxes; ++j)
         {
-            if (j <= i)
-            {
-                iou_mask[row_base + j] = 0;
-            }
-            else
-            {
-                iou_mask[row_base + j] = is_iou_over_threshold(
-                    sorted_data[i].box.data(),
-                    sorted_data[j].box.data(),
-                    iou_threshold
-                ); 
-            }
+            // only need to fill upper triangular part of matrix
+            iou_mask[row_base + j] = is_iou_over_threshold(
+                sorted_data[i].box.data(),
+                sorted_data[j].box.data(),
+                iou_threshold
+            ); 
         }
     }
 }
@@ -135,6 +131,7 @@ __device__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int n
 // block size = min(aligned_num_boxes, 1024)
 // grid size = 1
 // nms_output : [num_boxes, 3] as [batch_index, class_index, box_index] with padded values after num_selected_boxes
+// TODO can change output to kept list and the num_selected_boxes to also avoid prefilling
 __device__ void filter_nms_output(
     const nms_data* sorted_data,
     const bool* iou_mask,
@@ -150,9 +147,9 @@ __device__ void filter_nms_output(
     extern __shared__ bool removed[];
     for (int idx = tid; idx < num_boxes; idx += n_threads)
     {
-        nms_output[idx * 3 + 0] = 0;
-        nms_output[idx * 3 + 1] = 0;
-        nms_output[idx * 3 + 2] = 0;
+        nms_output[idx * 3 + 0] = -1;
+        nms_output[idx * 3 + 1] = -1;
+        nms_output[idx * 3 + 2] = -1;
         removed[idx] = sorted_data[idx].score < score_threshold;
     }
     __syncthreads();
@@ -160,6 +157,11 @@ __device__ void filter_nms_output(
     int output_idx = 0;
     for (int i = 0; i < num_boxes; ++i)
     {
+        if(output_idx >= max_output_boxes_per_class)
+        {
+            __syncthreads();
+            break;
+        }
         if (not removed[i])
         {
             if(tid == 0)
@@ -175,10 +177,6 @@ __device__ void filter_nms_output(
             }
         }
         __syncthreads();
-        if(output_idx >= max_output_boxes_per_class)
-        {
-            break;
-        }
     }
 }
 
@@ -202,10 +200,10 @@ __global__ void nms_kernel(const float* boxes,
                            float score_threshold,
                            float iou_threshold)
 {
-    extern __shared__ bool removed[];
     bitonic_sort_boxes(boxes, scores, sorted_data, num_boxes, aligned_num_boxes);
+    __syncthreads();
     make_iou_mask(sorted_data, iou_mask, num_boxes, iou_threshold);
-    __syncthreads(); // TODO is this needed?
+    __syncthreads();
     filter_nms_output(sorted_data, iou_mask, nms_output, num_boxes, max_output_boxes_per_class, score_threshold);
 }
 
