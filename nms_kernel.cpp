@@ -103,10 +103,11 @@ __device__ inline bool is_iou_over_threshold(const T* a, const T* b, const float
 // grid size = 1
 // 
 // sorted_data: dims[aligned_num_boxes] of nms_data (read-only). Only access dim[num_boxes] since rest are sentinal values.
-// iou_mask: dims[num_boxes, num_boxes] output mask matrix for IOU values
-// TODO: make iou_mask use uint32_t as bitmasks. Each thread will need exclusive access to each uint32_t.
-// TODO: distribute work better since doing by row each thread has 1 to num_boxes IoU calculations
-__device__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int num_boxes, float iou_threshold)
+// iou_mask: dims[num_boxes, num_boxes] output mask matrix for IOU values.
+// TODO: Make iou_mask use uint32_t as bitmasks. Each thread will need exclusive access to each uint32_t.
+// TODO: Distribute work better since doing by row each thread has 1 to num_boxes IoU calculations.
+// TODO: Store only the part of the matrix used.
+__device__ void old_make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int num_boxes, float iou_threshold)
 {
     int n_threads = blockDim.x;
     int tid = threadIdx.x;
@@ -126,6 +127,88 @@ __device__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int n
     }
 }
 
+__device__ inline int ceil_div (int x, int y)
+{
+    return (x + y - 1) / y;
+}
+
+// Packed upper triangular index calculation
+// only works for j > i
+__device__ inline int calc_idx (int i, int j, int N)
+{
+    assert(j > i);
+    return (i * N - (i * (i + 1)) / 2) + j - (i + 1);
+}
+
+__device__ inline void fill_iou_mask_row (const nms_data* sorted_data, bool* iou_mask, int i, int N, float iou_threshold)
+{
+    for (int j = i + 1; j < N; ++j)
+    {
+        // only need to fill upper triangular part of matrix
+        iou_mask[calc_idx(i, j, N)] = is_iou_over_threshold(
+                sorted_data[i].box.data(),
+                sorted_data[j].box.data(),
+                iou_threshold
+        ); 
+    }
+}
+
+// Generate IOU pair mask 
+// block size = min(aligned_num_boxes, 1024)
+// grid size = 1
+// 
+// sorted_data: dims[aligned_num_boxes] of nms_data (read-only). Only access dim[num_boxes] since rest are sentinal values.
+// iou_mask: dims[(N-1) * N / 2] output mask matrix for IOU values.
+//  Storing only j > i indices of the triangular matrix. summation(g, 0, i) = (i * (i + 1)) / 2
+//  N = num_boxes
+// TODO: Make iou_mask use uint32_t as bitmasks. Each thread will need exclusive access to each uint32_t.
+__device__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int N, float iou_threshold)
+{
+    int tid = threadIdx.x;
+    int n_threads = blockDim.x;
+    int half = N / 2;
+    // Each thread does multiple of 2 rows to even out IoU work done by threads
+    for (int i = tid; i < half; i += n_threads) {
+        fill_iou_mask_row(sorted_data, iou_mask, i,         N, iou_threshold);
+        fill_iou_mask_row(sorted_data, iou_mask, N - 1 - i, N, iou_threshold);
+    }
+    if ((N & 1) && tid == 0) {
+        fill_iou_mask_row(sorted_data, iou_mask, half, N, iou_threshold); // middle row
+    }
+    //int tid = threadIdx.x;
+    //int n_threads = blockDim.x;
+    //if (N % 2)
+    //{
+    //    // odd N
+    //    // have thread 0 handle the first row
+    //    if(tid == 0)
+    //    {
+    //        fill_iou_mask_row(sorted_data, iou_mask, 0, N, iou_threshold);
+    //        for (int i = n_threads; i < (N - 1) / 2; i += n_threads)
+    //        {
+    //            fill_iou_mask_row(sorted_data, iou_mask, i, N, iou_threshold);
+    //            fill_iou_mask_row(sorted_data, iou_mask, N - i, N, iou_threshold);
+    //        }
+    //    }
+    //    else
+    //    {
+    //        for (int i = tid; i < N / 2; i += n_threads)
+    //        {
+    //            fill_iou_mask_row(sorted_data, iou_mask, i, N, iou_threshold);
+    //            fill_iou_mask_row(sorted_data, iou_mask, N - i, N, iou_threshold);
+    //        }
+    //    }
+    //}
+    //else
+    //{
+    //    // even N
+    //    for (int i = tid; i < N / 2; i += n_threads)
+    //    {
+    //        fill_iou_mask_row(sorted_data, iou_mask, i, N, iou_threshold);
+    //        fill_iou_mask_row(sorted_data, iou_mask, N - i - 1, N, iou_threshold);
+    //    }
+    //}
+}
 
 // Filter out boxes in a sequential greedy manner.
 // block size = min(aligned_num_boxes, 1024)
@@ -171,9 +254,9 @@ __device__ void filter_nms_output(
                 nms_output[output_idx * 3 + 2] = sorted_data[i].box_index;
             }
             ++output_idx;
-            for(int j = tid; j < num_boxes; j += n_threads)
+            for(int j = i + 1 + tid; j < num_boxes; j += n_threads)
             {
-                removed[j] |= iou_mask[i * num_boxes + j];
+                removed[j] |= iou_mask[calc_idx(i, j, num_boxes)];
             }
         }
         __syncthreads();
@@ -294,7 +377,8 @@ static bool run_nms_test(const char* name,
     HIP_CHECK(hipMalloc(&d_boxes, num_boxes * 4 * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_scores, num_boxes * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_sorted, aligned * sizeof(nms_data)));
-    HIP_CHECK(hipMalloc(&d_iou_mask, num_boxes * num_boxes * sizeof(bool)));
+    int iou_mat_size = (num_boxes - 1) * num_boxes / 2;
+    HIP_CHECK(hipMalloc(&d_iou_mask, iou_mat_size * sizeof(bool)));
     HIP_CHECK(hipMalloc(&d_nms_output, num_boxes * 3 * sizeof(int64_t)));
 
     HIP_CHECK(hipMemcpy(d_boxes, h_boxes.data(), num_boxes * 4 * sizeof(float), hipMemcpyHostToDevice));
