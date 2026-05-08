@@ -1,4 +1,6 @@
 #include <hip/hip_runtime.h>
+#include <algorithm>
+#include <cassert>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -355,6 +357,13 @@ static unsigned int next_power_of_two(unsigned int n)
 // Test harness
 // ---------------------------------------------------------------------------
 
+// Host mirror of the device-side calc_idx for the packed upper-triangular
+// iou_mask layout. Only valid for j > i.
+static inline int host_calc_idx(int i, int j, int N)
+{
+    return (i * N - (i * (i + 1)) / 2) + j - (i + 1);
+}
+
 static bool run_nms_test(const char* name,
                          const std::vector<float>& h_boxes,
                          const std::vector<float>& h_scores,
@@ -378,7 +387,8 @@ static bool run_nms_test(const char* name,
     HIP_CHECK(hipMalloc(&d_scores, num_boxes * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_sorted, aligned * sizeof(nms_data)));
     int iou_mat_size = (num_boxes - 1) * num_boxes / 2;
-    HIP_CHECK(hipMalloc(&d_iou_mask, iou_mat_size * sizeof(bool)));
+    // Avoid hipMalloc(0) for the N=1 case (no upper-triangular pairs).
+    HIP_CHECK(hipMalloc(&d_iou_mask, std::max(iou_mat_size, 1) * sizeof(bool)));
     HIP_CHECK(hipMalloc(&d_nms_output, num_boxes * 3 * sizeof(int64_t)));
 
     HIP_CHECK(hipMemcpy(d_boxes, h_boxes.data(), num_boxes * 4 * sizeof(float), hipMemcpyHostToDevice));
@@ -393,17 +403,20 @@ static bool run_nms_test(const char* name,
     HIP_CHECK(hipDeviceSynchronize());
 
     std::vector<nms_data> h_sorted(aligned);
-    std::vector<bool> h_iou_mask(num_boxes * num_boxes);
+    // iou_mask uses a packed upper-triangular layout: only (i, j) with j > i.
+    std::vector<bool> h_iou_mask(iou_mat_size);
     std::vector<int64_t> h_nms_output(num_boxes * 3);
 
     HIP_CHECK(hipMemcpy(h_sorted.data(), d_sorted, aligned * sizeof(nms_data), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(h_nms_output.data(), d_nms_output, num_boxes * 3 * sizeof(int64_t), hipMemcpyDeviceToHost));
 
     // std::vector<bool> is bit-packed; copy via a temporary byte buffer.
-    std::vector<char> mask_buf(num_boxes * num_boxes);
-    HIP_CHECK(hipMemcpy(mask_buf.data(), d_iou_mask, num_boxes * num_boxes * sizeof(bool), hipMemcpyDeviceToHost));
-    for (int i = 0; i < num_boxes * num_boxes; i++)
-        h_iou_mask[i] = mask_buf[i];
+    if (iou_mat_size > 0) {
+        std::vector<char> mask_buf(iou_mat_size);
+        HIP_CHECK(hipMemcpy(mask_buf.data(), d_iou_mask, iou_mat_size * sizeof(bool), hipMemcpyDeviceToHost));
+        for (int i = 0; i < iou_mat_size; i++)
+            h_iou_mask[i] = mask_buf[i];
+    }
 
     bool passed = true;
 
@@ -425,15 +438,20 @@ static bool run_nms_test(const char* name,
 
     printf("    Params: score_threshold=%.2f  iou_threshold=%.2f  max_output=%d\n",
            score_threshold, iou_threshold, max_output_boxes_per_class);
-    printf("    IoU mask (threshold=%.2f):\n", iou_threshold);
+    printf("    IoU mask (threshold=%.2f, packed upper triangular; '.' = unused):\n",
+           iou_threshold);
     printf("        ");
     for (int j = 0; j < num_boxes; j++)
         printf(" %2d", j);
     printf("   (sorted position)\n");
     for (int i = 0; i < num_boxes; i++) {
         printf("      %d:", i);
-        for (int j = 0; j < num_boxes; j++)
-            printf("  %d", h_iou_mask[i * num_boxes + j] ? 1 : 0);
+        for (int j = 0; j < num_boxes; j++) {
+            if (j > i)
+                printf("  %d", h_iou_mask[host_calc_idx(i, j, num_boxes)] ? 1 : 0);
+            else
+                printf("  .");
+        }
         printf("   (box%d)\n", h_sorted[i].box_index);
     }
 
