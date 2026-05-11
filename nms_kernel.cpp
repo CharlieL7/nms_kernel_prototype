@@ -31,7 +31,8 @@ struct nms_data
 //   boxes:  [num_boxes, 4]              (read-only)
 //   scores: [num_boxes]                 (read-only)
 //   output: [aligned_num_boxes]         of nms_dataa
-//   TODO could sort on score and box_index and then gather boxes
+//   TODO: Could sort on score and box_index and then gather boxes. Saves memory but then
+//   needs to do the gather that would probably be slower.
 __device__ void bitonic_sort_boxes(const float* boxes,
                                    const float* scores,
                                    nms_data* output,
@@ -157,6 +158,7 @@ __device__ inline void fill_iou_mask_row (const nms_data* sorted_data, bool* iou
 
 // Generate IOU pair mask 
 // block size = min(aligned_num_boxes, 1024)
+// NOTE: some tread inefficency possible because aligned_num_boxes >= num_boxes.
 // grid size = 1
 // 
 // sorted_data: dims[aligned_num_boxes] of nms_data (read-only). Only access dim[num_boxes] since rest are sentinal values.
@@ -174,53 +176,24 @@ __device__ void make_iou_mask(const nms_data* sorted_data, bool* iou_mask, int N
         fill_iou_mask_row(sorted_data, iou_mask, i,         N, iou_threshold);
         fill_iou_mask_row(sorted_data, iou_mask, N - 1 - i, N, iou_threshold);
     }
-    if ((N & 1) && tid == 0) {
+    // Handling odd number of boxes
+    if ((N & 1) and tid == 0) {
         fill_iou_mask_row(sorted_data, iou_mask, half, N, iou_threshold); // middle row
     }
-    //int tid = threadIdx.x;
-    //int n_threads = blockDim.x;
-    //if (N % 2)
-    //{
-    //    // odd N
-    //    // have thread 0 handle the first row
-    //    if(tid == 0)
-    //    {
-    //        fill_iou_mask_row(sorted_data, iou_mask, 0, N, iou_threshold);
-    //        for (int i = n_threads; i < (N - 1) / 2; i += n_threads)
-    //        {
-    //            fill_iou_mask_row(sorted_data, iou_mask, i, N, iou_threshold);
-    //            fill_iou_mask_row(sorted_data, iou_mask, N - i, N, iou_threshold);
-    //        }
-    //    }
-    //    else
-    //    {
-    //        for (int i = tid; i < N / 2; i += n_threads)
-    //        {
-    //            fill_iou_mask_row(sorted_data, iou_mask, i, N, iou_threshold);
-    //            fill_iou_mask_row(sorted_data, iou_mask, N - i, N, iou_threshold);
-    //        }
-    //    }
-    //}
-    //else
-    //{
-    //    // even N
-    //    for (int i = tid; i < N / 2; i += n_threads)
-    //    {
-    //        fill_iou_mask_row(sorted_data, iou_mask, i, N, iou_threshold);
-    //        fill_iou_mask_row(sorted_data, iou_mask, N - i - 1, N, iou_threshold);
-    //    }
-    //}
 }
 
 // Filter out boxes in a sequential greedy manner.
 // block size = min(aligned_num_boxes, 1024)
 // grid size = 1
-// nms_output : [num_boxes, 3] as [batch_index, class_index, box_index] with padded values after num_selected_boxes
-// TODO can change output to kept list and the num_selected_boxes to also avoid prefilling
+// nms_output:   [min(num_boxes, max_output_boxes_per_class), 3] as
+//               [batch_index, class_index, box_index]. Only the first
+//               *num_selected entries are written.
+// num_selected: scalar count of kept boxes (written by thread 0).
 __device__ void filter_nms_output(
     const nms_data* sorted_data,
     const bool* iou_mask,
     int64_t* nms_output,
+    int64_t* num_selected,
     const int num_boxes,
     const int max_output_boxes_per_class,
     const float score_threshold)
@@ -228,13 +201,11 @@ __device__ void filter_nms_output(
     int n_threads = blockDim.x;
     int tid = threadIdx.x;
 
-    // fill nms_output with pad value and do score_threshold removal
+    // Initialize removed[] from score_threshold. nms_output is no longer
+    // prefilled; the caller reads only the first *num_selected entries.
     extern __shared__ bool removed[];
     for (int idx = tid; idx < num_boxes; idx += n_threads)
     {
-        nms_output[idx * 3 + 0] = -1;
-        nms_output[idx * 3 + 1] = -1;
-        nms_output[idx * 3 + 2] = -1;
         removed[idx] = sorted_data[idx].score < score_threshold;
     }
     __syncthreads();
@@ -263,22 +234,29 @@ __device__ void filter_nms_output(
         }
         __syncthreads();
     }
+
+    if (tid == 0)
+    {
+        *num_selected = static_cast<int64_t>(output_idx);
+    }
 }
 
 
 // Fused NMS: sort + IoU mask + greedy filter in a single kernel launch.
 // Single block, single batch, single class.
-//   boxes:       [num_boxes, 4]              (read-only)
-//   scores:      [num_boxes]                 (read-only)
-//   sorted_data: [aligned_num_boxes]         of nms_data (intermediate)
-//   iou_mask:    [num_boxes, num_boxes]      of bool     (intermediate)
-//   nms_output:  [num_boxes, 3]              of int64_t  (output)
+//   boxes:        [num_boxes, 4]                                       (read-only)
+//   scores:       [num_boxes]                                          (read-only)
+//   sorted_data:  [aligned_num_boxes]               of nms_data        (intermediate)
+//   iou_mask:     [(num_boxes - 1) * num_boxes / 2] of bool, packed    (intermediate)
+//   nms_output:   [min(num_boxes, max_output_boxes_per_class), 3]      (output)
+//   num_selected: scalar int64_t count of kept boxes                   (output)
 // Dynamic shared memory: num_boxes * sizeof(bool) for the removed[] array.
 __global__ void nms_kernel(const float* boxes,
                            const float* scores,
                            nms_data* sorted_data,
                            bool* iou_mask,
                            int64_t* nms_output,
+                           int64_t* num_selected,
                            int num_boxes,
                            int aligned_num_boxes,
                            int max_output_boxes_per_class,
@@ -289,7 +267,8 @@ __global__ void nms_kernel(const float* boxes,
     __syncthreads();
     make_iou_mask(sorted_data, iou_mask, num_boxes, iou_threshold);
     __syncthreads();
-    filter_nms_output(sorted_data, iou_mask, nms_output, num_boxes, max_output_boxes_per_class, score_threshold);
+    filter_nms_output(sorted_data, iou_mask, nms_output, num_selected,
+                      num_boxes, max_output_boxes_per_class, score_threshold);
 }
 
 /*
@@ -382,6 +361,7 @@ static bool run_nms_test(const char* name,
     nms_data *d_sorted;
     bool *d_iou_mask;
     int64_t *d_nms_output;
+    int64_t *d_num_selected;
 
     HIP_CHECK(hipMalloc(&d_boxes, num_boxes * 4 * sizeof(float)));
     HIP_CHECK(hipMalloc(&d_scores, num_boxes * sizeof(float)));
@@ -389,14 +369,19 @@ static bool run_nms_test(const char* name,
     int iou_mat_size = (num_boxes - 1) * num_boxes / 2;
     // Avoid hipMalloc(0) for the N=1 case (no upper-triangular pairs).
     HIP_CHECK(hipMalloc(&d_iou_mask, std::max(iou_mat_size, 1) * sizeof(bool)));
-    HIP_CHECK(hipMalloc(&d_nms_output, num_boxes * 3 * sizeof(int64_t)));
+    int output_capacity = std::min(num_boxes, max_output_boxes_per_class);
+    // Avoid hipMalloc(0) when max_output_boxes_per_class == 0.
+    HIP_CHECK(hipMalloc(&d_nms_output, std::max(output_capacity, 1) * 3 * sizeof(int64_t)));
+    HIP_CHECK(hipMalloc(&d_num_selected, sizeof(int64_t)));
 
     HIP_CHECK(hipMemcpy(d_boxes, h_boxes.data(), num_boxes * 4 * sizeof(float), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_scores, h_scores.data(), num_boxes * sizeof(float), hipMemcpyHostToDevice));
 
+    // assuming num_boxes < 64000  (64KB L2)
     size_t shared_bytes = num_boxes * sizeof(bool);
     hipLaunchKernelGGL(nms_kernel, dim3(1), dim3(block_size), shared_bytes, 0,
                        d_boxes, d_scores, d_sorted, d_iou_mask, d_nms_output,
+                       d_num_selected,
                        num_boxes, static_cast<int>(aligned),
                        max_output_boxes_per_class, score_threshold, iou_threshold);
     HIP_CHECK(hipGetLastError());
@@ -405,10 +390,13 @@ static bool run_nms_test(const char* name,
     std::vector<nms_data> h_sorted(aligned);
     // iou_mask uses a packed upper-triangular layout: only (i, j) with j > i.
     std::vector<bool> h_iou_mask(iou_mat_size);
-    std::vector<int64_t> h_nms_output(num_boxes * 3);
+    std::vector<int64_t> h_nms_output(std::max(output_capacity, 1) * 3);
+    int64_t h_num_selected = 0;
 
     HIP_CHECK(hipMemcpy(h_sorted.data(), d_sorted, aligned * sizeof(nms_data), hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemcpy(h_nms_output.data(), d_nms_output, num_boxes * 3 * sizeof(int64_t), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(h_nms_output.data(), d_nms_output,
+                        std::max(output_capacity, 1) * 3 * sizeof(int64_t), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(&h_num_selected, d_num_selected, sizeof(int64_t), hipMemcpyDeviceToHost));
 
     // std::vector<bool> is bit-packed; copy via a temporary byte buffer.
     if (iou_mat_size > 0) {
@@ -419,6 +407,12 @@ static bool run_nms_test(const char* name,
     }
 
     bool passed = true;
+
+    if (h_num_selected != static_cast<int64_t>(expected_count)) {
+        printf("FAIL (num_selected: expected %d, got %lld)\n",
+               expected_count, (long long)h_num_selected);
+        passed = false;
+    }
 
     for (int i = 0; i < expected_count && passed; i++) {
         int64_t got = h_nms_output[i * 3 + 2];
@@ -455,11 +449,12 @@ static bool run_nms_test(const char* name,
         printf("   (box%d)\n", h_sorted[i].box_index);
     }
 
-    printf("    Kept boxes: ");
-    for (int i = 0; i < expected_count; i++)
+    printf("    num_selected=%lld  Kept boxes: ", (long long)h_num_selected);
+    for (int64_t i = 0; i < h_num_selected; i++)
         printf("box%lld ", (long long)h_nms_output[i * 3 + 2]);
     printf("\n");
 
+    HIP_CHECK(hipFree(d_num_selected));
     HIP_CHECK(hipFree(d_nms_output));
     HIP_CHECK(hipFree(d_iou_mask));
     HIP_CHECK(hipFree(d_sorted));
